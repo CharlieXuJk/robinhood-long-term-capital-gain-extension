@@ -1,34 +1,324 @@
-import { useState } from 'react';
-import reactLogo from '@/assets/react.svg';
-import wxtLogo from '/wxt.svg';
+import { useState, useEffect, useRef } from 'react';
 import './App.css';
 
+declare const chrome: any;
+
+interface LongTermData {
+  soldLongTerm: number;
+  sellableLongTerm: number;
+  currentPrice: number;
+  totalShares: number;
+  longTermShares: number;
+}
+
 function App() {
-  const [count, setCount] = useState(0);
+  const [isDataLoaded, setIsDataLoaded] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [symbols, setSymbols] = useState<string[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('');
+  const [symbolData, setSymbolData] = useState<LongTermData | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    checkDataStatus();
+  }, []);
+
+  const checkDataStatus = async () => {
+    try {
+      // Check if extension is properly loaded
+      if (!chrome.runtime?.id) {
+        setError('Extension not properly loaded. Please reload the extension.');
+        return;
+      }
+
+      console.log('Chrome runtime ID:', chrome.runtime.id);
+      console.log('Chrome runtime available:', !!chrome.runtime);
+      console.log('Chrome runtime sendMessage available:', !!chrome.runtime.sendMessage);
+
+      // First test if background script is responding
+      console.log('Testing background script connection...');
+      
+      // Add a timeout to prevent hanging
+      const pingPromise = new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error('Ping timeout after 5 seconds'));
+        }, 5000);
+        
+        chrome.runtime.sendMessage({ action: 'ping' }, (response) => {
+          clearTimeout(timeout);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(response);
+          }
+        });
+      });
+
+      const pingResponse = await pingPromise as any;
+      if (!pingResponse || !pingResponse.success) {
+        setError('Background script not responding. Please reload the extension.');
+        return;
+      }
+      console.log('Background script is responding:', pingResponse);
+
+      const response = await chrome.runtime.sendMessage({ action: 'checkDataLoaded' }) as any;
+      if (response && response.isDataLoaded !== undefined) {
+        setIsDataLoaded(response.isDataLoaded);
+        if (response.isDataLoaded) {
+          loadSymbols();
+        }
+      } else {
+        console.log('No response from background script, data not loaded');
+      }
+    } catch (error) {
+      console.error('Error checking data status:', error);
+      setError(`Failed to connect to background script: ${error instanceof Error ? error.message : 'Unknown error'}. Please reload the extension.`);
+    }
+  };
+
+  const loadSymbols = async () => {
+    try {
+      const response = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error('Load symbols timeout after 5 seconds'));
+        }, 5000);
+        
+        chrome.runtime.sendMessage({ action: 'getAllSymbols' }, (response) => {
+          clearTimeout(timeout);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(response);
+          }
+        });
+      }) as any;
+      
+      if (response && response.success) {
+        setSymbols(response.symbols);
+      } else {
+        console.log('Failed to load symbols:', response?.error);
+      }
+    } catch (error) {
+      console.error('Error loading symbols:', error);
+      setError('Failed to load symbols. Please try again.');
+    }
+  };
+
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setIsLoading(true);
+    setError(null);
+    setSuccess(null);
+
+    try {
+      const text = await file.text();
+      const lines = text.split('\n');
+      
+      // Simple CSV parser that handles quoted fields
+      const parseCSVLine = (line: string): string[] => {
+        const result = [];
+        let current = '';
+        let inQuotes = false;
+        
+        for (let i = 0; i < line.length; i++) {
+          const char = line[i];
+          if (char === '"') {
+            inQuotes = !inQuotes;
+          } else if (char === ',' && !inQuotes) {
+            result.push(current.trim());
+            current = '';
+          } else {
+            current += char;
+          }
+        }
+        result.push(current.trim());
+        return result;
+      };
+      
+      // Parse CSV data
+      const records = lines.slice(1)
+        .filter(line => line.trim())
+        .map(line => {
+          const values = parseCSVLine(line);
+          return {
+            "Activity Date": values[0] || "",
+            "Process Date": values[1] || "",
+            "Settle Date": values[2] || "",
+            "Instrument": values[3] || "",
+            "Description": values[4] || "",
+            "Trans Code": values[5] || "",
+            "Quantity": values[6] || "",
+            "Price": values[7] || "",
+            "Amount": values[8] || ""
+          };
+        });
+
+      const response = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error('CSV processing timeout after 10 seconds'));
+        }, 10000);
+        
+        chrome.runtime.sendMessage({
+          action: 'processCSV',
+          data: records
+        }, (response) => {
+          clearTimeout(timeout);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(response);
+          }
+        });
+      }) as any;
+
+      if (response && response.success) {
+        setIsDataLoaded(true);
+        setSuccess(`✅ Successfully processed ${records.length} transactions!`);
+        loadSymbols();
+      } else {
+        setError(`❌ Error: ${response?.error || 'Unknown error processing CSV'}`);
+      }
+    } catch (error) {
+      setError(`❌ Error reading file: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleSymbolSelect = async (symbol: string) => {
+    setSelectedSymbol(symbol);
+    setSymbolData(null);
+    setError(null);
+
+    try {
+      const response = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error('Symbol data timeout after 5 seconds'));
+        }, 5000);
+        
+        chrome.runtime.sendMessage({
+          action: 'getSymbolData',
+          symbol: symbol
+        }, (response) => {
+          clearTimeout(timeout);
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve(response);
+          }
+        });
+      }) as any;
+
+      if (response && response.success) {
+        setSymbolData(response.data);
+      } else {
+        setError(`No data found for ${symbol}: ${response?.error || 'Unknown error'}`);
+      }
+    } catch (error) {
+      setError(`Error fetching data for ${symbol}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  };
+
+  const formatCurrency = (amount: number) => 
+    `$${amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   return (
-    <>
-      <div>
-        <a href="https://wxt.dev" target="_blank">
-          <img src={wxtLogo} className="logo" alt="WXT logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
+    <div className="app">
+      <h2>📈 Robinhood Long-Term Calculator</h2>
+      
+      {!isDataLoaded ? (
+        <div className="upload-section">
+          <h3>📁 Upload Transaction CSV</h3>
+          <p>Upload your Robinhood transaction history CSV file to get started.</p>
+          
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv"
+            onChange={handleFileUpload}
+            style={{ display: 'none' }}
+          />
+          
+          <button 
+            onClick={() => fileInputRef.current?.click()}
+            disabled={isLoading}
+            className="upload-button"
+          >
+            {isLoading ? '🔄 Processing...' : '📤 Upload CSV File'}
+          </button>
+        </div>
+      ) : (
+        <div className="data-section">
+          <h3>📊 Long-Term Capital Gains Data</h3>
+          <p>Select a stock symbol to view your long-term selling opportunities.</p>
+          
+          <div className="symbol-selector">
+            <select 
+              value={selectedSymbol} 
+              onChange={(e) => handleSymbolSelect(e.target.value)}
+              className="symbol-select"
+            >
+              <option value="">Select a symbol...</option>
+              {symbols.map(symbol => (
+                <option key={symbol} value={symbol}>{symbol}</option>
+              ))}
+            </select>
+          </div>
+
+          {symbolData && (
+            <div className="symbol-data">
+              <h4>📈 {selectedSymbol} Analysis</h4>
+              <div className="data-grid">
+                <div className="data-item">
+                  <span className="label">Current Price:</span>
+                  <span className="value">{formatCurrency(symbolData.currentPrice)}</span>
+                </div>
+                <div className="data-item">
+                  <span className="label">Total Shares:</span>
+                  <span className="value">{symbolData.totalShares.toFixed(4)}</span>
+                </div>
+                <div className="data-item">
+                  <span className="label">Long-term Shares:</span>
+                  <span className="value">{symbolData.longTermShares.toFixed(4)}</span>
+                </div>
+                <div className="data-item highlight">
+                  <span className="label">Sold (Long-term):</span>
+                  <span className="value sold">{formatCurrency(symbolData.soldLongTerm)}</span>
+                </div>
+                <div className="data-item highlight">
+                  <span className="label">Sellable (Long-term):</span>
+                  <span className="value sellable">{formatCurrency(symbolData.sellableLongTerm)}</span>
+                </div>
+              </div>
+              
+              <div className="info-box">
+                💡 The "Sellable" amount shows how much you can sell while staying in the favorable long-term capital gains tax bracket.
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <div className="error-message">
+          {error}
+        </div>
+      )}
+
+      {success && (
+        <div className="success-message">
+          {success}
+        </div>
+      )}
+
+      <div className="footer">
+        <p>💡 Navigate to any Robinhood stock page to see this data automatically!</p>
       </div>
-      <h1>WXT + React</h1>
-      <div className="card">
-        <button onClick={() => setCount((count) => count + 1)}>
-          count is {count}
-        </button>
-        <p>
-          Edit <code>src/App.tsx</code> and save to test HMR
-        </p>
-      </div>
-      <p className="read-the-docs">
-        Click on the WXT and React logos to learn more
-      </p>
-    </>
+    </div>
   );
 }
 
