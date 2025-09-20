@@ -118,44 +118,70 @@ function App() {
       const text = await file.text();
       const lines = text.split('\n');
       
-      // Simple CSV parser that handles quoted fields
-      const parseCSVLine = (line: string): string[] => {
+      // Advanced CSV parser that handles multi-line quoted fields
+      const parseCSV = (csvText: string): string[][] => {
         const result = [];
         let current = '';
         let inQuotes = false;
+        let currentRow = [];
         
-        for (let i = 0; i < line.length; i++) {
-          const char = line[i];
+        for (let i = 0; i < csvText.length; i++) {
+          const char = csvText[i];
+          const nextChar = csvText[i + 1];
+          
           if (char === '"') {
             inQuotes = !inQuotes;
           } else if (char === ',' && !inQuotes) {
-            result.push(current.trim());
+            currentRow.push(current.trim());
             current = '';
+          } else if ((char === '\n' || char === '\r') && !inQuotes) {
+            if (currentRow.length > 0 || current.trim()) {
+              currentRow.push(current.trim());
+              if (currentRow.length >= 9) { // Ensure we have all required fields
+                result.push(currentRow);
+              }
+              currentRow = [];
+              current = '';
+            }
           } else {
             current += char;
           }
         }
-        result.push(current.trim());
+        
+        // Handle the last row
+        if (currentRow.length > 0 || current.trim()) {
+          currentRow.push(current.trim());
+          if (currentRow.length >= 9) {
+            result.push(currentRow);
+          }
+        }
+        
         return result;
       };
       
       // Parse CSV data
-      const records = lines.slice(1)
-        .filter(line => line.trim())
-        .map(line => {
-          const values = parseCSVLine(line);
-          return {
-            "Activity Date": values[0] || "",
-            "Process Date": values[1] || "",
-            "Settle Date": values[2] || "",
-            "Instrument": values[3] || "",
-            "Description": values[4] || "",
-            "Trans Code": values[5] || "",
-            "Quantity": values[6] || "",
-            "Price": values[7] || "",
-            "Amount": values[8] || ""
-          };
-        });
+      const allRows = parseCSV(text);
+      console.log(`📊 Parsed ${allRows.length} total rows from CSV`);
+      
+      const records = allRows.slice(1) // Skip header
+        .map(row => ({
+          "Activity Date": row[0] || "",
+          "Process Date": row[1] || "",
+          "Settle Date": row[2] || "",
+          "Instrument": row[3] || "",
+          "Description": row[4] || "",
+          "Trans Code": row[5] || "",
+          "Quantity": row[6] || "",
+          "Price": row[7] || "",
+          "Amount": row[8] || ""
+        }));
+      
+      console.log(`📊 Processed ${records.length} transaction records`);
+      console.log(`📊 Sample record:`, records[0]);
+      
+      // Show unique transaction codes
+      const uniqueCodes = [...new Set(records.map(r => r["Trans Code"]))];
+      console.log(`📊 Unique transaction codes:`, uniqueCodes);
 
       const response = await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
